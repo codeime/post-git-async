@@ -15,14 +15,14 @@ In short, it converts the git prompt logic from [posh-git-sh](https://github.com
 The current version also includes several hot-path optimizations:
 
 - Prefer a single `git status --porcelain=v2 --branch --untracked-files=all -z` call to collect branch, ahead/behind, stash, and file status; count untracked files individually instead of collapsing directories
-- Parse porcelain v2 output with zsh-native NUL splitting instead of a per-record `read` loop
+- Parse porcelain v2 output with zsh-native NUL splitting and C-level array pattern counting instead of a per-record shell loop
 - Use `GIT_OPTIONAL_LOCKS=0` for all prompt-related Git calls
 - Cache Git capability detection (`porcelain v2` / `--show-stash`) in the parent shell so workers do not re-run `git status -h`
-- Pass the already-resolved absolute gitdir into the worker to avoid a second `rev-parse --git-dir`
+- Discover the physical gitdir (repos, worktrees, submodules, bare repos, `.git` dirs, and non-Git dirs) purely in Zsh without forking `rev-parse`, and pass it into the worker
 - Skip the extra `rev-parse` repo-context probe when a modern `git status --porcelain=v2` succeeds (bare repos, `.git` directories, and older Git still use the fallback probe)
-- Cache the resolved gitdir per directory so working below the repo root does not fork a `rev-parse` on every prompt
-- Move full `git config` loading into the worker so in-flight/debounce short-circuits skip that cost
-- Cancel timed-out or superseded workers by terminating their process tree, so orphaned `git status` scans do not keep running
+- Keep all `git config` loading inside the worker so `precmd` never blocks on synchronous `git config` forks and live config changes (`include`, `includeIf`, worktree, env) take effect immediately
+- Communicate with background workers over zero-temp-file anonymous pipes (`exec {fd}< <(...)`) with `zselect` debounce waiting (no FIFOs or temporary files in `${TMPDIR:-/tmp}`)
+- Reap already-finished workers cleanly before timeout cancellation, and terminate timed-out or superseded worker process trees so orphaned `git status` scans do not keep running
 - Reuse the in-flight async task for the same repository inside the current shell instead of restarting background work on rapid consecutive Enter presses
 - Apply a short debounce window to repeated refreshes in the same repository, and schedule at most one extra background refresh when needed
 - Clean up and restart a timed-out background worker on the next refresh so a stuck worker does not occupy the slot forever
@@ -224,7 +224,7 @@ zsh tests/run.zsh
 python3 tests/pty-refresh.py
 ```
 
-It covers feature-detection caching, stash skipping when file status is disabled, porcelain v2 parsing (rename/untracked counting), bare-repo and `.git`-directory rendering, the gitdir cache, worker cancellation (no orphaned Git processes), and the fifo worker protocol. The suite creates temporary repositories under `mktemp -d` and only ever kills processes it spawned itself.
+It covers feature-detection caching, stash skipping when file status is disabled, porcelain v2 parsing (rename/untracked counting and header injection hardening), bare-repo/worktree/symlink and `.git`-directory handling, `sh_word_split`/`promptsubst` safety, worker cancellation (no orphaned Git processes), and the anonymous-pipe worker protocol. The suite creates temporary repositories under `mktemp -d` and only ever kills processes it spawned itself.
 
 The Python suite uses real interactive zsh terminals and temporary Git repositories to verify debounce refreshes, commands during a scan, directory/configuration changes, and exit cleanup. It retains transcripts on failure; use `--keep-transcripts` to retain successful runs or `--plugin PATH` to check an installed copy.
 
@@ -316,7 +316,7 @@ rm -rf ~/.oh-my-zsh/custom/plugins/posh-git-async
 - Git information is empty when the terminal first opens, and appears after the first async refresh completes
 - After switching to another repository, the Git section may be empty briefly until the async refresh updates it
 - Prompt state and async tasks exist only in the current shell process and are not shared across terminals
-- Worker IPC uses short-lived FIFO/result files under `${TMPDIR:-/tmp}` and removes them after completion, cancellation, or shell exit
+- Worker IPC uses anonymous pipes (`< <(...)`) with zero temporary files created under `${TMPDIR:-/tmp}`
 - If you install by copying files instead of using a symlink, later changes in this repository will not be synced automatically into `~/.oh-my-zsh/custom/plugins/posh-git-async/`
 
 ## License

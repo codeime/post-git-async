@@ -61,16 +61,20 @@ def active(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    state = subprocess.run(
-        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
-    ).stdout.strip()
-    return bool(state) and not state.startswith("Z")
+    try:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+    except PermissionError:
+        return True
 
 
 class Shell:
-    def __init__(self, cwd, plugin, debounce=None, timeout=None):
+    def __init__(self, cwd, plugin, debounce=None, timeout=None, tmpdir=None):
         self.cwd = cwd
         self.plugin = plugin
+        self.tmpdir = tmpdir
         self.transcript = ""
         self.forced_termination = False
         self.pid, self.fd = pty.fork()
@@ -78,6 +82,8 @@ class Shell:
             os.chdir(cwd)
             env = dict(os.environ, TERM="xterm-256color", GIT_CONFIG_NOSYSTEM="1",
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+            if tmpdir is not None:
+                env["TMPDIR"] = str(tmpdir)
             os.execve("/bin/zsh", ["zsh", "-d", "-f", "-i"], env)
         try:
             self._setup(debounce, timeout)
@@ -394,24 +400,27 @@ def test_timeout_excludes_wait(root, plugin):
 
 def test_scan_timeout(root, plugin):
     repo = new_repo(root / "repo", "main")
-    shell = Shell(repo, plugin, timeout=0.2)
+    tmpdir = root / "tmp"
+    tmpdir.mkdir()
+    shell = Shell(repo, plugin, timeout=0.2, tmpdir=tmpdir)
     try:
         log = root / "hook-pids"
         slow_git(repo, log, seconds=3.0, exit_status=1)
         first, before = shell.send("touch slow.txt")
-        require(first["pid"] > 0 and first["file"], "slow Git worker did not start")
+        require(first["pid"] > 0, "slow Git worker did not start")
+        require(list(tmpdir.iterdir()) == [], f"unexpected temp files in TMPDIR: {list(tmpdir.iterdir())}")
         require(shell.read_for(2, lambda: log.exists() and len(log.read_text().splitlines()) >= 2),
                 "real Git fsmonitor hook did not start")
         hook_pids = [int(line) for line in log.read_text().splitlines()]
         shell.read_for(0.3)
         shell.send("git config --unset core.fsmonitor")
         await_count(shell, 1, before, timeout=5)
+        time.sleep(0.15)
         require(not active(first["pid"]), f"timed-out worker {first['pid']} survived")
         require(all(not active(pid) for pid in hook_pids),
                 f"timed-out Git hook children survived: {hook_pids}")
-        require(not Path(first["file"]).exists(),
-                f"timed-out worker result file survived: {first['file']}")
-        return "timed-out real Git hook cancelled; fresh worker rendered +1"
+        require(list(tmpdir.iterdir()) == [], f"temp files leaked in TMPDIR: {list(tmpdir.iterdir())}")
+        return "timed-out real Git hook cancelled; fresh worker rendered +1 (verified 0 files in TMPDIR)"
     finally:
         shell.close()
         save_transcript(root, shell)
@@ -419,16 +428,19 @@ def test_scan_timeout(root, plugin):
 
 def test_exit_cleanup(root, plugin):
     repo = new_repo(root / "repo", "main")
-    shell = Shell(repo, plugin)
+    tmpdir = root / "tmp"
+    tmpdir.mkdir()
+    shell = Shell(repo, plugin, tmpdir=tmpdir)
     log = root / "hook-pids"
     try:
         slow_git(repo, log, seconds=3.0)
         current, _ = shell.send("touch exit.txt")
-        require(current["pid"] > 0 and current["file"], "no live worker/result file at exit")
+        require(current["pid"] > 0, "no live worker at exit")
+        require(list(tmpdir.iterdir()) == [], f"unexpected temp files in TMPDIR: {list(tmpdir.iterdir())}")
         require(shell.read_for(2, lambda: log.exists() and len(log.read_text().splitlines()) >= 2),
                 "real Git fsmonitor child did not start")
         child_pids = [int(line) for line in log.read_text().splitlines()]
-        worker_pid, result_file = current["pid"], current["file"]
+        worker_pid = current["pid"]
         save_transcript(root, shell)
         natural_exit = shell.close(graceful_timeout=2)
         shell = None
@@ -436,8 +448,8 @@ def test_exit_cleanup(root, plugin):
         require(natural_exit, "shell needed forced termination instead of zshexit cleanup")
         require(not active(worker_pid), f"worker {worker_pid} survived shell exit")
         require(all(not active(pid) for pid in child_pids), f"Git hook children survived shell exit: {child_pids}")
-        require(not Path(result_file).exists(), f"temporary result file survived exit: {result_file}")
-        return f"worker {worker_pid}, {len(child_pids)} hook child, result file removed"
+        require(list(tmpdir.iterdir()) == [], f"temp files leaked in TMPDIR: {list(tmpdir.iterdir())}")
+        return f"worker {worker_pid}, {len(child_pids)} hook child cleaned up (verified 0 files in TMPDIR)"
     finally:
         if shell is not None:
             shell.close()

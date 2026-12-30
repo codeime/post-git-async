@@ -15,14 +15,14 @@ posh-git-async 是一个 oh-my-zsh 插件，专为在大型 Git 仓库中使用 
 当前版本还额外做了几项热路径优化：
 
 - 优先使用一次 `git status --porcelain=v2 --branch --untracked-files=all -z` 获取分支、ahead/behind、stash 和文件状态；未跟踪文件逐个计数，不再合并目录
-- 用 zsh 原生 NUL 分割解析 porcelain v2 输出，避免逐条 `read` 循环
+- 用 zsh 原生 NUL 分割与 C 层数组通配计数解析 porcelain v2 输出，消除高频路径的逐条 Shell 循环
 - 所有 prompt 相关 Git 调用统一使用 `GIT_OPTIONAL_LOCKS=0`
 - 在父 shell 缓存 Git 能力探测（`porcelain v2` / `--show-stash`），避免每个 worker 重复执行 `git status -h`
-- 把已解析的绝对 gitdir 传给 worker，避免再次 `rev-parse --git-dir`
+- 用纯 Zsh 沿物理路径向上发现 gitdir（覆盖普通仓库、worktree、submodule、bare 仓库、`.git` 目录、符号链接及非 Git 目录），不再在 `precmd` 中 fork `rev-parse`，并将绝对 gitdir 传给 worker
 - 现代 `git status --porcelain=v2` 成功时跳过额外的 `rev-parse` 仓库上下文探测（bare 仓库、`.git` 目录内、旧版 Git 仍走 fallback 探测）
-- 按目录缓存已解析的 gitdir，在仓库子目录里不再每次 prompt 都 fork 一次 `rev-parse`
-- 将完整 `git config` 读取移入 worker，使 in-flight/debounce 短路不再承担这笔开销
-- 取消超时或过期 worker 时会终止其进程树，避免残留的 `git status` 继续扫描
+- 将全部 `git config` 读取放在 worker 内完成，`precmd` 零同步 `git config` 开销，且 `include`/`includeIf`/worktree/环境变量配置修改实时生效
+- 通过零临时文件的匿名管道（`exec {fd}< <(...)`）通信，并使用内置 `zselect` 执行防抖等待（不在 `${TMPDIR:-/tmp}` 创建任何 FIFO 或临时文件）
+- 超时回收前优先无信号收割已完成的 worker；取消真正超时或过期 worker 时会终止其进程树，避免残留的 `git status` 继续扫描
 - 当前 shell 内会复用同一仓库的 in-flight 异步任务，避免连续回车时重复重启后台查询
 - 同一仓库的连续刷新会做短暂 debounce，并在需要时只补一次后台刷新
 - 后台任务超时后会在下一次刷新时自动回收并重启，避免单个卡住的 worker 长时间占位
@@ -224,7 +224,7 @@ zsh tests/run.zsh
 python3 tests/pty-refresh.py
 ```
 
-覆盖内容包括：能力探测缓存、file status 关闭时跳过 stash、porcelain v2 解析（rename/untracked 计数）、bare 仓库与 `.git` 目录内的渲染、gitdir 缓存、worker 取消（无孤儿 Git 进程）以及 fifo worker 协议。测试只在 `mktemp -d` 的临时目录里建仓库，也只会 kill 自己创建的进程。
+覆盖内容包括：能力探测缓存、file status 关闭时跳过 stash、porcelain v2 解析（rename/untracked 计数及 header 伪造防护）、bare/worktree/符号链接与 `.git` 目录处理、`sh_word_split`/`promptsubst` 安全防护、worker 取消（无孤儿 Git 进程）以及匿名管道 worker 协议。测试只在 `mktemp -d` 的临时目录里建仓库，也只会 kill 自己创建的进程。
 
 Python 测试通过真实交互式 zsh 终端和临时 Git 仓库验证防抖刷新、扫描期间的命令、目录与配置切换，以及退出清理。失败时保留终端记录；可用 `--keep-transcripts` 保留成功记录，或用 `--plugin PATH` 验证已安装副本。
 
@@ -316,7 +316,7 @@ rm -rf ~/.oh-my-zsh/custom/plugins/posh-git-async
 - 首次打开终端时 git 信息为空，第一次异步完成后才显示
 - 切换到另一个仓库后，git 区域可能会短暂为空，异步刷新后更新
 - 当前 prompt 结果和异步任务只存在于当前 shell 内存中，不会跨终端共享
-- worker 通信用 `${TMPDIR:-/tmp}` 下的短生命周期 FIFO/result 文件，完成、取消或 shell 退出时会清理
+- worker 通信使用匿名管道（`< <(...)`），不在 `${TMPDIR:-/tmp}` 创建任何临时文件或 FIFO
 - 如果你使用“复制文件”安装方式，仓库里的后续修改不会自动同步到 `~/.oh-my-zsh/custom/plugins/posh-git-async/`
 
 ## 许可证
